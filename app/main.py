@@ -1,10 +1,12 @@
 import os
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import psycopg2
 from fastapi import APIRouter, FastAPI, HTTPException, Query
+from psycopg2 import errors as pg_errors
 from psycopg2.extras import RealDictCursor
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -110,6 +112,104 @@ async def get_version():
     return {
         "version": APP_VERSION
     }
+
+
+# ---------------------------------------------------------------------------
+# Profils GitHub (lecture seule)
+#
+# Un administrateur demande la synchronisation d'un compte GitHub (POST /profiles de l'API de l'analyseur) ; le collecteur
+# récupère ses repos (mis en favori, possédés, suivis) et les écrit dans github.repositories + profiles.profile_repos.
+# Ces routes ne font que LIRE le résultat (schéma `profiles`, créé par GitRepoSetup : 05_schema_profiles.sql).
+# ---------------------------------------------------------------------------
+
+PROFILE_LOGIN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,38}$")      # identique à la contrainte CHECK du schéma
+PROFILE_RELATIONS = ("starred", "owned", "watching")
+
+profiles_router = APIRouter(prefix="/profiles", tags=["profiles"])
+
+
+def _profile_key(login: str) -> str:
+    key = login.strip().lstrip("@").lower()
+    if not PROFILE_LOGIN_RE.match(key):
+        raise HTTPException(status_code=422, detail="Invalid GitHub username (letters, digits, '-' and '_' only, 39 characters max).")
+    return key
+
+
+def _profiles_unavailable(exc: Exception) -> HTTPException:
+    if isinstance(exc, (pg_errors.UndefinedTable, pg_errors.InvalidSchemaName, pg_errors.InsufficientPrivilege)):
+        return HTTPException(status_code=503, detail="Profiles are not available yet: the database schema is not up to date "
+                                                      "(05_schema_profiles.sql and role scripts from GitRepoSetup).")
+    return HTTPException(status_code=503, detail=f"Unable to query database: {exc}")
+
+
+@profiles_router.get("/{login}")
+def get_profile(login: str) -> dict[str, Any]:
+    """Profil GitHub synchronisé : identité et nombre de repos par type de lien (starred, owned, watching).
+    404 si ce compte n'a pas (encore) été synchronisé."""
+    key = _profile_key(login)
+    try:
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT login, display_name, avatar_url, html_url, synced_at FROM profiles.profiles WHERE login = %s", (key,))
+                profile = cur.fetchone()
+                if profile is None:
+                    raise HTTPException(status_code=404, detail="Unknown profile: not synchronized yet.")
+                cur.execute("SELECT relation, count(*) AS n FROM profiles.profile_repos WHERE login = %s GROUP BY relation", (key,))
+                counts = {r: 0 for r in PROFILE_RELATIONS}
+                counts.update({row["relation"]: row["n"] for row in cur.fetchall()})
+                cur.execute("SELECT count(DISTINCT repository_id) FROM profiles.profile_repos WHERE login = %s", (key,))
+                counts["total"] = cur.fetchone()["count"]
+        return {**_serialize_row(dict(profile)), "repos": counts}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _profiles_unavailable(exc) from exc
+
+
+@profiles_router.get("/{login}/repositories")
+def get_profile_repositories(
+    login: str,
+    relation: str | None = Query(default=None, description="starred, owned or watching; omit for all"),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    """Repos d'un profil, avec les mêmes champs que /repositories (github.repositories) plus `relations` (liens de CE profil
+    avec le repo) et `interacted_at` (date la plus récente connue : mise en favori, création...). Les plus récents d'abord."""
+    key = _profile_key(login)
+    if relation is not None and relation not in PROFILE_RELATIONS:
+        raise HTTPException(status_code=422, detail=f"Invalid relation: expected one of {', '.join(PROFILE_RELATIONS)}.")
+    having = "HAVING %s = ANY(array_agg(relation))" if relation else ""
+    query = f"""
+        SELECT r.*, p.relations, p.interacted_at
+        FROM (
+            SELECT repository_id,
+                   array_agg(relation ORDER BY relation) AS relations,
+                   max(interacted_at)                    AS interacted_at
+            FROM profiles.profile_repos
+            WHERE login = %s
+            GROUP BY repository_id
+            {having}
+        ) p
+        JOIN github.repositories r ON r.id = p.repository_id
+        ORDER BY p.interacted_at DESC NULLS LAST, r.stars DESC, r.id
+        LIMIT %s
+    """
+    params: tuple[Any, ...] = (key, relation, limit) if relation else (key, limit)
+    try:
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT 1 FROM profiles.profiles WHERE login = %s", (key,))
+                if cur.fetchone() is None:
+                    raise HTTPException(status_code=404, detail="Unknown profile: not synchronized yet.")
+                cur.execute(query, params)
+                rows = cur.fetchall()
+        return {"login": key, "relation": relation, "limit": limit, "count": len(rows), "items": [dict(row) for row in rows]}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _profiles_unavailable(exc) from exc
+
+
+app.include_router(profiles_router)
 
 
 # ---------------------------------------------------------------------------

@@ -57,3 +57,34 @@ curl "http://localhost:8000/repositories?limit=100"
 ```
 
 Le service renvoie un JSON contenant les champs de `github.repositories` triés par `stars` puis `updated_at`.
+
+
+## Profils GitHub (lecture seule)
+
+Un administrateur demande la synchronisation d'un compte GitHub (`POST /profiles` de l'API de l'analyseur) ; le collecteur
+écrit ses repos dans `github.repositories` et les liens dans `profiles.profile_repos`. L'API ne fait que lire le résultat
+(schéma `profiles` créé par GitRepoSetup, `05_schema_profiles.sql` ; le rôle lecteur y a déjà accès en lecture).
+
+```http
+GET /profiles/{login}
+GET /profiles/{login}/repositories?relation=starred|owned|watching&limit=100
+```
+
+- `{login}` : nom d'utilisateur GitHub (casse et `@` ignorés). Invalide → 422, profil pas encore synchronisé → 404.
+- `/profiles/{login}` : identité (`display_name`, `avatar_url`, `html_url`, `synced_at`) et nombre de repos par lien dans `repos`
+  (`starred`, `owned`, `watching`, `total` = repos distincts).
+- `/profiles/{login}/repositories` : mêmes champs que `/repositories`, plus `relations` (liste des liens de ce profil avec le repo)
+  et `interacted_at` (date la plus récente connue, `null` si inconnue). Un repo présent dans plusieurs listes n'apparaît qu'une fois.
+  Tri : interaction la plus récente d'abord, puis étoiles. `limit` : 1 à 500 (100 par défaut).
+- Si le schéma `profiles` n'est pas encore installé (API déployée avant GitRepoSetup), ces deux routes répondent 503 avec un message
+  explicite ; le reste de l'API n'est pas affecté.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+PROFILES_TEST_DB=1 POSTGRES_HOST=... POSTGRES_DB=... POSTGRES_USER=github_reader POSTGRES_PASSWORD=... pytest tests
+```
+
+Les tests demandent une base jetable initialisée par GitRepoSetup (compte administrateur `TEST_ADMIN_USER` / `TEST_ADMIN_PASSWORD`,
+par défaut `postgres`, pour créer les données de test). Sans `PROFILES_TEST_DB=1`, ils sont ignorés.
