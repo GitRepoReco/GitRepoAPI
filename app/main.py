@@ -9,6 +9,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from psycopg2 import errors as pg_errors
 from psycopg2.extras import RealDictCursor
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 APP_VERSION = os.getenv("APP_VERSION", "dev")
 
@@ -106,6 +107,45 @@ def list_top_repositories(
         }
     except Exception as exc:  # pragma: no cover - defensive guard for runtime DB failure
         raise HTTPException(status_code=503, detail=f"Unable to query database: {exc}") from exc
+
+README_MAX_CHARS = 300_000       # safeguard: a few READMEs are several MB; the website only needs a readable text
+
+
+@app.get("/repositories/readme")
+def get_repository_readme(
+    id: str | None = Query(default=None, max_length=100, description="Repository id (github.repositories.id)"),
+    full_name: str | None = Query(default=None, max_length=200, description="owner/repo, used when no id is given"),
+) -> dict[str, Any]:
+    """Latest collected README of a repository (markdown text), by `id` or by `full_name`.
+    404 if the repository is unknown or has no README; `truncated` is true when the text was cut at README_MAX_CHARS."""
+    if not id and not full_name:
+        raise HTTPException(status_code=422, detail="Provide `id` or `full_name`.")
+    where, param = ("r.id = %s", id) if id else ("lower(r.full_name) = lower(%s)", full_name)
+    query = f"""
+        SELECT r.id AS repository_id, r.full_name, d.commit_sha, d.collected_at,
+               left(d.content, %s) AS content, length(d.content) AS size
+        FROM github.repositories r
+        JOIN LATERAL (
+            SELECT commit_sha, collected_at, content FROM github.readmes
+            WHERE repository_id = r.id AND content IS NOT NULL AND content <> ''
+            ORDER BY collected_at DESC NULLS LAST, id DESC LIMIT 1
+        ) d ON TRUE
+        WHERE {where}
+        LIMIT 1
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(query, (README_MAX_CHARS, param))
+                row = cur.fetchone()
+    except Exception as exc:  # pragma: no cover - defensive guard for runtime DB failure
+        raise HTTPException(status_code=503, detail=f"Unable to query database: {exc}") from exc
+    if row is None:
+        raise HTTPException(status_code=404, detail="No README collected for this repository.")
+    out = _serialize_row(dict(row))
+    out["truncated"] = out["size"] > README_MAX_CHARS
+    return JSONResponse(out, headers={"Cache-Control": "public, max-age=3600"})
+
 
 @app.get("/version")
 async def get_version():

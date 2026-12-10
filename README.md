@@ -88,3 +88,14 @@ PROFILES_TEST_DB=1 POSTGRES_HOST=... POSTGRES_DB=... POSTGRES_USER=github_reader
 
 Les tests demandent une base jetable initialisée par GitRepoSetup (compte administrateur `TEST_ADMIN_USER` / `TEST_ADMIN_PASSWORD`,
 par défaut `postgres`, pour créer les données de test). Sans `PROFILES_TEST_DB=1`, ils sont ignorés.
+
+## README of a repository
+
+```http
+GET /repositories/readme?id=<repository id>
+GET /repositories/readme?full_name=owner/repo
+```
+
+Latest collected README (`github.readmes`, most recent `collected_at`) as markdown text: `{repository_id, full_name, commit_sha, collected_at, content, size, truncated}`.
+`content` is cut at 300,000 characters (`truncated: true`). 404 if the repository is unknown or has no README, 422 if neither parameter is given.
+The response is cacheable for one hour. Tests: `tests/test_readme.py` (same switches as the profile tests).
